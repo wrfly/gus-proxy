@@ -11,14 +11,14 @@ import (
 	"github.com/sirupsen/logrus"
 	"golang.org/x/net/proxy"
 
-	// socks4 proxy
+	// socks4 proxy dialer
 	_ "github.com/wrfly/gus-proxy/pkg/go-socks4"
-	// shadowsocks proxy
+	// shadowsocks proxy dialer
 	_ "github.com/wrfly/gus-proxy/pkg/ss"
 )
 
-// ...
 const (
+	// AuthHeader is the HTTP header used for upstream proxy authentication.
 	AuthHeader = "Proxy-Authorization"
 )
 
@@ -41,7 +41,7 @@ func proxyHTTP(httpAddr string) (*goproxy.ProxyHttpServer, error) {
 	proxyServer.Tr.Proxy = http.ProxyURL(proxyURL)
 	proxyServer.OnRequest().HandleConnect(goproxy.AlwaysMitm)
 
-	if proxyURL.User.String() != "" {
+	if proxyURL.User != nil && proxyURL.User.String() != "" {
 		pass, _ := proxyURL.User.Password()
 		user := proxyURL.User.Username()
 		proxyServer.ConnectDial = proxyServer.
@@ -56,12 +56,14 @@ func proxyHTTP(httpAddr string) (*goproxy.ProxyHttpServer, error) {
 			setBasicAuth(user, pass, req)
 			return req, nil
 		})
+	} else {
+		proxyServer.ConnectDial = proxyServer.NewConnectDialToProxy(proxyURL.String())
 	}
 
 	return proxyServer, nil
 }
 
-func proxySocks4(u *url.URL) (*goproxy.ProxyHttpServer, error) {
+func proxyFromURL(u *url.URL) (*goproxy.ProxyHttpServer, error) {
 	dialer, err := proxy.FromURL(u, proxy.Direct)
 	if err != nil {
 		return nil, err
@@ -74,8 +76,13 @@ func proxySocks4(u *url.URL) (*goproxy.ProxyHttpServer, error) {
 }
 
 func proxySocks5(socks5Addr string, auth proxy.Auth) (*goproxy.ProxyHttpServer, error) {
+	var authPtr *proxy.Auth
+	if auth.User != "" || auth.Password != "" {
+		a := auth
+		authPtr = &a
+	}
 
-	dialer, err := proxy.SOCKS5("tcp", socks5Addr, &auth, proxy.Direct)
+	dialer, err := proxy.SOCKS5("tcp", socks5Addr, authPtr, proxy.Direct)
 	if err != nil {
 		return nil, err
 	}
@@ -91,26 +98,22 @@ func proxyDirect() *goproxy.ProxyHttpServer {
 }
 
 func initGoProxy(host *Host) error {
-	var (
-		err         error
-		hostAndPort string
-	)
+	u, auth, scheme, hostAndPort, err := splitURL(host.Addr)
+	if err != nil {
+		return err
+	}
+	host.Auth = auth
+	host.Type = scheme
 
-	var u *url.URL
-	u, host.Auth, host.Type, hostAndPort = splitURL(host.Addr)
 	switch host.Type {
 	case DIRECT:
 		host.proxy = proxyDirect()
-	case HTTP:
+	case HTTP, HTTPS:
 		host.proxy, err = proxyHTTP(host.Addr)
 	case SOCKS5:
 		host.proxy, err = proxySocks5(hostAndPort, host.Auth)
-	case HTTPS:
-		// TODO:
-		// host.proxy, err = proxyHTTPS(host.Addr)
-	case ShadorSocks, SOCKS4:
-		host.proxy, err = proxySocks4(u)
-
+	case Shadowsocks, SOCKS4:
+		host.proxy, err = proxyFromURL(u)
 	default:
 		return fmt.Errorf("[%s]: unknown protocol %s", host.Addr, host.Type)
 	}
@@ -118,18 +121,17 @@ func initGoProxy(host *Host) error {
 	return err
 }
 
-func splitURL(URL string) (u *url.URL, auth proxy.Auth, scheme, host string) {
-	var err error
-	u, err = url.Parse(URL)
+func splitURL(rawURL string) (u *url.URL, auth proxy.Auth, scheme, host string, err error) {
+	u, err = url.Parse(rawURL)
 	if err != nil {
-		return
+		return nil, auth, "", "", err
 	}
-	scheme = u.Scheme
+	scheme = strings.ToLower(u.Scheme)
 	host = u.Host
 	if u.User != nil {
 		auth.User = u.User.Username()
 		auth.Password, _ = u.User.Password()
 	}
 
-	return u, auth, strings.ToLower(scheme), host
+	return u, auth, scheme, host, nil
 }

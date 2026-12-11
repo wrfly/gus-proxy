@@ -61,17 +61,14 @@ type socks4 struct {
 }
 
 func (s *socks4) Dial(network, addr string) (c net.Conn, err error) {
-	var buf []byte
-
 	switch network {
 	case "tcp", "tcp4":
 	default:
 		return nil, &socks4Error{message: ErrWrongConnType, details: network}
 	}
 
-	c, err = s.dialer.Dial(network, s.url.Host)
-	if err != nil {
-		return nil, &socks4Error{message: ErrConnFailed, details: err}
+	if s.url == nil || s.url.Host == "" {
+		return nil, &socks4Error{message: ErrWrongURL, details: "empty proxy host"}
 	}
 
 	host, port, err := net.SplitHostPort(addr)
@@ -79,17 +76,30 @@ func (s *socks4) Dial(network, addr string) (c net.Conn, err error) {
 		return nil, &socks4Error{message: ErrWrongURL, details: err}
 	}
 
+	iport, err := strconv.Atoi(port)
+	if err != nil || iport < 0 || iport > 65535 {
+		return nil, &socks4Error{message: ErrWrongURL, details: fmt.Sprintf("invalid port %q", port)}
+	}
+
 	ip, err := net.ResolveIPAddr("ip4", host)
 	if err != nil {
 		return nil, &socks4Error{message: ErrHostUnknown, details: err}
 	}
 	ip4 := ip.IP.To4()
+	if ip4 == nil {
+		return nil, &socks4Error{message: ErrHostUnknown, details: host}
+	}
+
+	c, err = s.dialer.Dial(network, s.url.Host)
+	if err != nil {
+		return nil, &socks4Error{message: ErrConnFailed, details: err}
+	}
 
 	var bport [2]byte
-	iport, _ := strconv.Atoi(port)
 	binary.BigEndian.PutUint16(bport[:], uint16(iport))
 
-	buf = []byte{socks_version, socks_connect}
+	buf := make([]byte, 0, 8+len(socks_ident)+1)
+	buf = append(buf, socks_version, socks_connect)
 	buf = append(buf, bport[:]...)
 	buf = append(buf, ip4...)
 	buf = append(buf, socks_ident...)
@@ -97,25 +107,25 @@ func (s *socks4) Dial(network, addr string) (c net.Conn, err error) {
 
 	i, err := c.Write(buf)
 	if err != nil {
+		c.Close()
 		return nil, &socks4Error{message: ErrSocksServer, details: err}
 	}
 	if l := len(buf); i != l {
+		c.Close()
 		return nil, &socks4Error{message: ErrSocksServer, details: fmt.Sprintf("write %d bytes, expected %d", i, l)}
 	}
 
 	var resp [8]byte
-	i, err = c.Read(resp[:])
-	if err != nil && err != io.EOF {
+	if _, err = io.ReadFull(c, resp[:]); err != nil {
+		c.Close()
 		return nil, &socks4Error{message: ErrSocksServer, details: err}
-	}
-	if i != 8 {
-		return nil, &socks4Error{message: ErrSocksServer, details: fmt.Sprintf("read %d bytes, expected 8", i)}
 	}
 
 	switch resp[1] {
 	case access_granted:
 		return c, nil
 	case access_identd_required, access_identd_failed:
+		c.Close()
 		return nil, &socks4Error{message: ErrIdentRequired, details: strconv.FormatInt(int64(resp[1]), 16)}
 	default:
 		c.Close()

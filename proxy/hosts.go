@@ -2,11 +2,12 @@ package proxy
 
 import (
 	"fmt"
-	"io/ioutil"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/elazarl/goproxy"
@@ -16,71 +17,144 @@ import (
 	"github.com/wrfly/gus-proxy/utils"
 )
 
-var localIP string
+// DefaultCheckURL is the default endpoint used to check proxy availability.
+const DefaultCheckURL = utils.DefaultIPCheckURL
 
-func init() {
-	ip, err := utils.PublicIP()
-	if err != nil {
-		panic(err)
-	}
-	localIP = ip
+var (
+	localIPMu sync.RWMutex
+	localIP   string
+)
+
+// LocalIP returns the cached local public IP address.
+func LocalIP() string {
+	localIPMu.RLock()
+	defer localIPMu.RUnlock()
+	return localIP
 }
 
+// SetLocalIP sets the cached local public IP address.
+func SetLocalIP(ip string) {
+	localIPMu.Lock()
+	localIP = ip
+	localIPMu.Unlock()
+}
+
+// ResolveLocalIP fetches and caches the current host's public IP from checkURL
+// (defaulting to DefaultCheckURL when empty).
+func ResolveLocalIP(checkURL string) (string, error) {
+	if checkURL == "" {
+		checkURL = DefaultCheckURL
+	}
+	ip, err := utils.PublicIPFrom(checkURL, nil)
+	if err != nil {
+		return "", err
+	}
+	SetLocalIP(ip)
+	return ip, nil
+}
+
+// Hosts manages a thread-safe collection of proxy hosts.
 type Hosts struct {
 	hosts []*Host
 	m     sync.RWMutex
 }
 
+// Add appends a proxy host to the collection.
 func (h *Hosts) Add(p *Host) {
 	h.m.Lock()
 	h.hosts = append(h.hosts, p)
 	h.m.Unlock()
 }
 
-func (h *Hosts) Hosts() []*Host {
-	return h.hosts
+// Replace atomically replaces all stored proxy hosts.
+func (h *Hosts) Replace(hosts []*Host) {
+	cp := make([]*Host, len(hosts))
+	copy(cp, hosts)
+	h.m.Lock()
+	h.hosts = cp
+	h.m.Unlock()
 }
 
+// Hosts returns a snapshot copy of all stored proxy hosts.
+func (h *Hosts) Hosts() []*Host {
+	h.m.RLock()
+	defer h.m.RUnlock()
+	cp := make([]*Host, len(h.hosts))
+	copy(cp, h.hosts)
+	return cp
+}
+
+// Len returns the number of stored proxy hosts.
 func (h *Hosts) Len() int32 {
+	h.m.RLock()
+	defer h.m.RUnlock()
 	return int32(len(h.hosts))
 }
 
+// Host returns the proxy host at index i, or nil if out of range.
 func (h *Hosts) Host(i int) *Host {
 	h.m.RLock()
-	l := len(h.hosts)
-	if l <= i {
+	defer h.m.RUnlock()
+	if i < 0 || i >= len(h.hosts) {
 		return nil
 	}
-	p := h.hosts[i]
-	h.m.RUnlock()
-	return p
+	return h.hosts[i]
 }
 
-// Host defines the proxy
+// Host defines an upstream proxy server.
 type Host struct {
-	Type      string  // http or socks5 or direct
-	Addr      string  // 127.0.0.1:1080
-	Ping      float32 // 66 ms
-	Available bool
-	Auth      proxy.Auth
+	Type     string // http, https, socks4, socks5, ss, or direct
+	Addr     string // e.g. socks5://127.0.0.1:1080
+	Auth     proxy.Auth
+	CheckURL string // optional override; defaults to DefaultCheckURL
+
+	available atomic.Bool
+	pingBits  atomic.Uint32
 
 	u     *url.URL
 	proxy *goproxy.ProxyHttpServer
 }
 
+// IsAvailable reports whether the proxy is currently marked available.
+func (host *Host) IsAvailable() bool {
+	return host.available.Load()
+}
+
+// SetAvailable updates the proxy availability flag safely across goroutines.
+func (host *Host) SetAvailable(v bool) {
+	host.available.Store(v)
+}
+
+// Ping returns the last measured round-trip latency in milliseconds.
+func (host *Host) Ping() float32 {
+	return math.Float32frombits(host.pingBits.Load())
+}
+
+// SetPing sets the round-trip latency in milliseconds safely across goroutines.
+func (host *Host) SetPing(ms float32) {
+	host.pingBits.Store(math.Float32bits(ms))
+}
+
+// ServeHTTP forwards the HTTP request through this proxy host.
 func (host *Host) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	host.proxy.ServeHTTP(w, r)
 }
 
-func (host *Host) Init() (err error) {
+// Init parses the proxy address, checks TCP reachability for non-direct proxies,
+// and initializes the underlying goproxy handler.
+func (host *Host) Init() error {
 	logrus.Debugf("init proxy [%s]", host.Addr)
-	host.u, err = url.Parse(host.Addr)
+	u, err := url.Parse(host.Addr)
 	if err != nil {
 		return err
 	}
+	if !u.IsAbs() {
+		return fmt.Errorf("invalid proxy url [%s]: not absolute", host.Addr)
+	}
+	host.u = u
 
-	if host.u.Scheme != "direct" {
-		conn, err := net.DialTimeout("tcp", host.u.Host, 3*time.Second)
+	if u.Scheme != DIRECT {
+		conn, err := net.DialTimeout("tcp", u.Host, 3*time.Second)
 		if err != nil {
 			return err
 		}
@@ -90,8 +164,16 @@ func (host *Host) Init() (err error) {
 	return initGoProxy(host)
 }
 
-func (host *Host) CheckAvaliable() (err error) {
-	logrus.Debugf("check [%s] avaliable", host.Addr)
+// CheckAvailable verifies proxy connectivity by requesting CheckURL (defaulting to
+// http://ip.kfd.me), ensures non-direct proxies do not expose the local public IP,
+// and records the response latency.
+func (host *Host) CheckAvailable() error {
+	logrus.Debugf("check [%s] available", host.Addr)
+
+	checkURL := host.CheckURL
+	if checkURL == "" {
+		checkURL = DefaultCheckURL
+	}
 
 	cli := &http.Client{Timeout: 3 * time.Second}
 	if host.proxy != nil {
@@ -99,28 +181,31 @@ func (host *Host) CheckAvaliable() (err error) {
 	}
 	defer cli.CloseIdleConnections()
 
-	resp, err := cli.Get("http://ip.kfd.me")
+	start := time.Now()
+	ip, err := utils.PublicIPFrom(checkURL, cli)
 	if err != nil {
-		return fmt.Errorf("request failed: %s", err)
+		host.SetAvailable(false)
+		return fmt.Errorf("request failed: %w", err)
 	}
-	defer resp.Body.Close()
+	latencyMs := float32(time.Since(start).Microseconds()) / 1000.0
 
-	bs, err := ioutil.ReadAll(resp.Body)
-	if err != nil {
-		return err
-	}
-	if len(bs) >= 1 {
-		bs = bs[:len(bs)-1]
-	}
-	logrus.Debugf("proxy [%s] got IP %s", host.Addr, bs)
-	if host.Type != DIRECT && string(bs) == localIP {
-		return fmt.Errorf("bad proxy [%s], same IP", host.Addr)
+	logrus.Debugf("proxy [%s] got IP %s (%.2fms)", host.Addr, ip, latencyMs)
+	if host.Type != DIRECT {
+		curLocalIP := LocalIP()
+		if curLocalIP == "" {
+			if resolved, rerr := ResolveLocalIP(checkURL); rerr == nil {
+				curLocalIP = resolved
+			} else {
+				logrus.Debugf("failed to resolve local IP: %v", rerr)
+			}
+		}
+		if curLocalIP != "" && ip == curLocalIP {
+			host.SetAvailable(false)
+			return fmt.Errorf("bad proxy [%s], same IP", host.Addr)
+		}
 	}
 
-	host.Available = true
-	// TODO: ping is not avaliable since different operating system
-	// has different ping
-	// host.Ping = utils.Ping(host.u.Hostname())
-
+	host.SetPing(latencyMs)
+	host.SetAvailable(true)
 	return nil
 }

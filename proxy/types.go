@@ -1,20 +1,18 @@
 package proxy
 
-// supported chose method
+// Supported scheduling methods.
 const (
 	RR     = "round_robin"
 	RANDOM = "random"
 	PING   = "ping"
 )
 
-// supported protocols
+// Supported proxy protocols.
 const (
-	DIRECT = "direct"
-	HTTP   = "http"
-	HTTPS  = "https"
-	SOCKS4 = "socks4"
-	SOCKS5 = "socks5"
-
-	// shadowsocks protocol
-	ShadorSocks = "ss"
+	DIRECT      = "direct"
+	HTTP        = "http"
+	HTTPS       = "https"
+	SOCKS4      = "socks4"
+	SOCKS5      = "socks5"
+	Shadowsocks = "ss"
 )

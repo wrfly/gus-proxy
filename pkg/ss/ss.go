@@ -20,21 +20,20 @@ func ssDialer(u *url.URL, d proxy.Dialer) (proxy.Dialer, error) {
 		return nil, fmt.Errorf("empty user")
 	}
 
-	ss := new(shadowsocks)
-	ss.dialer = d
-
 	cipherName := u.User.Username()
-	ss.server = u.Host
 	passwd, _ := u.User.Password()
 
 	logrus.Debugf("init url: %+v %s", u, cipherName)
 	cipher, err := core.PickCipher(cipherName, []byte{}, passwd)
 	if err != nil {
-		return nil, fmt.Errorf("pick cipher err: %s", err)
+		return nil, fmt.Errorf("pick cipher err: %w", err)
 	}
-	ss.cipher = cipher
 
-	return ss, nil
+	return &shadowsocks{
+		dialer: d,
+		cipher: cipher,
+		server: u.Host,
+	}, nil
 }
 
 type shadowsocks struct {
@@ -45,15 +44,35 @@ type shadowsocks struct {
 }
 
 func (ss *shadowsocks) Dial(network, addr string) (net.Conn, error) {
-	if network != "tcp" {
-		return ss.dialer.Dial(network, addr)
+	if network != "tcp" && network != "tcp4" && network != "tcp6" {
+		if ss.dialer != nil {
+			return ss.dialer.Dial(network, addr)
+		}
+		return net.Dial(network, addr)
 	}
 
-	rc, err := net.Dial("tcp", ss.server)
-	if err != nil {
-		return nil, fmt.Errorf("dial target err: %s", err)
+	tgt := socks.ParseAddr(addr)
+	if tgt == nil {
+		return nil, fmt.Errorf("invalid target address: %s", addr)
 	}
+
+	var (
+		rc  net.Conn
+		err error
+	)
+	if ss.dialer != nil {
+		rc, err = ss.dialer.Dial("tcp", ss.server)
+	} else {
+		rc, err = net.Dial("tcp", ss.server)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("dial target err: %w", err)
+	}
+
 	rc = ss.cipher.StreamConn(rc)
-	rc.Write(socks.ParseAddr(addr))
+	if _, err := rc.Write(tgt); err != nil {
+		rc.Close()
+		return nil, fmt.Errorf("write target addr err: %w", err)
+	}
 	return rc, nil
 }

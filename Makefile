@@ -24,7 +24,7 @@ build: bin
 
 .PHONY: test
 test:
-	go test -cover -v ./...
+	go test -race -cover -v ./...
 
 .PHONY: dev
 dev: build
@@ -33,15 +33,19 @@ dev: build
 .PHONY: curl
 curl:
 	for i in `seq 9`;do \
-		curl --proxy http://localhost:8080 i.kfd.me ; \
+		curl --proxy http://localhost:8080 http://ip.kfd.me ; \
 	done
 
 .PHONY: release
-release:
-	GOOS=linux GOARCH=amd64 go build $(GO_LDFLAGS) -o $(BIN)/$(NAME)_linux_amd64 .
-	GOOS=darwin GOARCH=amd64 go build $(GO_LDFLAGS) -o $(BIN)/$(NAME)_darwin_amd64 .
+release: bin
+	GOOS=linux GOARCH=amd64 go build $(GO_LDFLAGS) -o $(BIN)/$(NAME)_linux_amd64 $(PKG)
+	GOOS=linux GOARCH=arm64 go build $(GO_LDFLAGS) -o $(BIN)/$(NAME)_linux_arm64 $(PKG)
+	GOOS=darwin GOARCH=amd64 go build $(GO_LDFLAGS) -o $(BIN)/$(NAME)_darwin_amd64 $(PKG)
+	GOOS=darwin GOARCH=arm64 go build $(GO_LDFLAGS) -o $(BIN)/$(NAME)_darwin_arm64 $(PKG)
 	tar -C $(BIN) -czf $(BIN)/$(NAME)_linux_amd64.tgz $(NAME)_linux_amd64
+	tar -C $(BIN) -czf $(BIN)/$(NAME)_linux_arm64.tgz $(NAME)_linux_arm64
 	tar -C $(BIN) -czf $(BIN)/$(NAME)_darwin_amd64.tgz $(NAME)_darwin_amd64
+	tar -C $(BIN) -czf $(BIN)/$(NAME)_darwin_arm64.tgz $(NAME)_darwin_arm64
 
 .PHONY: image
 image:

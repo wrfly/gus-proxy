@@ -2,7 +2,6 @@ package utils
 
 import (
 	"math/rand"
-	"time"
 )
 
 var userAgents = []string{
@@ -47,8 +46,5 @@ var userAgents = []string{
 
 // RandomUA returns a random user-agent
 func RandomUA() string {
-	source := rand.NewSource(time.Now().UnixNano())
-	r := rand.New(source)
-	i := r.Int() % len(userAgents)
-	return userAgents[i]
+	return userAgents[rand.Intn(len(userAgents))]
 }
