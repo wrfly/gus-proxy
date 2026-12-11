@@ -383,14 +383,29 @@ func TestSocks4AndShadowsocksProxy(t *testing.T) {
 	})
 }
 
-func TestDirectLiveIPCheck(t *testing.T) {
+func TestDirectProxy(t *testing.T) {
 	assert.Equal(t, "http://ip.kfd.me", DefaultCheckURL)
 
-	h := &Host{Addr: "direct://0.0.0.0"}
+	ipSrv := startMockIPServer(t, "198.51.100.1")
+	defer ipSrv.Close()
+	SetLocalIP("198.51.100.1")
+
+	// Direct proxy is allowed even when returned IP equals local IP.
+	h := &Host{Addr: "direct://0.0.0.0", CheckURL: ipSrv.URL}
 	require.NoError(t, h.Init())
 	assert.Equal(t, DIRECT, h.Type)
 
 	require.NoError(t, h.CheckAvailable())
+	assert.True(t, h.IsAvailable())
+	assert.GreaterOrEqual(t, h.Ping(), float32(0))
+}
+
+func TestDirectLiveIPCheck(t *testing.T) {
+	h := &Host{Addr: "direct://0.0.0.0"}
+	require.NoError(t, h.Init())
+	if err := h.CheckAvailable(); err != nil {
+		t.Skipf("live external endpoint %s unavailable in this environment: %v", DefaultCheckURL, err)
+	}
 	assert.True(t, h.IsAvailable())
 	assert.Greater(t, h.Ping(), float32(0))
 }
