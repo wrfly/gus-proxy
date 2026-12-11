@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"sort"
+	"strings"
 	"sync/atomic"
 
 	"github.com/elazarl/goproxy"
@@ -28,8 +29,23 @@ type Gustavo struct {
 
 	scheduler string // round_robin / random / ping
 	randomUA  bool
+	localDNS  bool
 	dnsDB     *db.DNS
 	next      atomic.Uint64
+}
+
+func extractHost(r *http.Request) string {
+	target := r.URL.Host
+	if target == "" {
+		target = r.Host
+	}
+	if host, _, err := net.SplitHostPort(target); err == nil {
+		return host
+	}
+	if strings.HasPrefix(target, "[") && strings.HasSuffix(target, "]") {
+		return target[1 : len(target)-1]
+	}
+	return target
 }
 
 func (gs *Gustavo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -38,9 +54,15 @@ func (gs *Gustavo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer r.Body.Close()
 	}
 
-	// Rebuild request destination with a resolved IP from DNS cache.
-	hostIP, resolvedHost := gs.dnsDB.SelectIP(r.Host)
-	r.URL.Host = resolvedHost
+	var hostIP string
+	if gs.localDNS && gs.dnsDB != nil {
+		// Rebuild request destination with a resolved IPv4 from local DNS cache.
+		var resolvedHost string
+		hostIP, resolvedHost = gs.dnsDB.SelectIP(r.Host)
+		r.URL.Host = resolvedHost
+	} else {
+		hostIP = extractHost(r)
+	}
 	if gs.randomUA {
 		r.Header.Set("User-Agent", utils.RandomUA())
 	}
@@ -138,13 +160,14 @@ func (gs *Gustavo) notProxyThisHost(host string) bool {
 	return false
 }
 
-// New creates a new Gustavo proxy handler from conf and dnsDB.
+// New creates a new Gustavo proxy handler from conf and optional dnsDB.
+// dnsDB is only required when conf.LocalDNS is true.
 func New(conf *config.Config, dnsDB *db.DNS) (GusProxy, error) {
 	logrus.Debug("init proxy")
 	if conf == nil {
 		return nil, errors.New("config is nil")
 	}
-	if dnsDB == nil {
+	if conf.LocalDNS && dnsDB == nil {
 		return nil, errors.New("DNS DB is nil")
 	}
 	if len(conf.ProxyHosts()) == 0 {
@@ -155,6 +178,7 @@ func New(conf *config.Config, dnsDB *db.DNS) (GusProxy, error) {
 		scheduler:   conf.Scheduler,
 		noProxyList: conf.NoProxyCIDR,
 		dnsDB:       dnsDB,
+		localDNS:    conf.LocalDNS,
 		randomUA:    conf.RandomUA,
 		directProxy: goproxy.NewProxyHttpServer(),
 	}, nil

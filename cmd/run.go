@@ -63,13 +63,17 @@ func runGus(conf *config.Config) error {
 	signal.Notify(sigStop, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sigStop)
 
-	// Init DNS cache DB.
-	logrus.Debug("init dns db")
-	dnsDB, err := db.New(conf.DBFilePath)
-	if err != nil {
-		return fmt.Errorf("init dns db: %w", err)
+	// Init DNS cache DB only when local DNS resolution is enabled.
+	var dnsDB *db.DNS
+	if conf.LocalDNS {
+		logrus.Debug("init dns db")
+		var err error
+		dnsDB, err = db.New(conf.DBFilePath)
+		if err != nil {
+			return fmt.Errorf("init dns db: %w", err)
+		}
+		defer dnsDB.Close()
 	}
-	defer dnsDB.Close()
 
 	handler, err := gus.New(conf, dnsDB)
 	if err != nil {
@@ -87,7 +91,7 @@ func runGus(conf *config.Config) error {
 	}
 
 	srv := http.Server{
-		Addr:    fmt.Sprintf("0.0.0.0:%s", conf.ListenPort),
+		Addr:    conf.ResolvedListenAddr(),
 		Handler: handler,
 	}
 	wg.Add(1)

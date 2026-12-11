@@ -34,12 +34,8 @@ var (
 	BuildAt  string
 )
 
-func main() {
-	conf := &config.Config{
-		NoProxyCIDR: make([]*net.IPNet, 0),
-	}
-
-	app := cli.App{
+func newApp(conf *config.Config, action func(*config.Config) error) *cli.App {
+	app := &cli.App{
 		Name:  "gus-proxy",
 		Usage: "Change proxy for every request",
 		Version: fmt.Sprintf("version: %s\tcommit: %s\tdate: %s",
@@ -71,8 +67,14 @@ func main() {
 			&cli.StringFlag{
 				Name:        "db-path",
 				Value:       "gus-proxy.db",
-				Usage:       "bolt db storage",
+				Usage:       "bolt db storage (used when --local-dns is enabled)",
 				Destination: &conf.DBFilePath,
+			},
+			&cli.BoolFlag{
+				Name:        "local-dns",
+				Usage:       "resolve target domain locally to IPv4 via DNS cache before proxying",
+				Value:       false,
+				Destination: &conf.LocalDNS,
 			},
 			&cli.BoolFlag{
 				Name:        "debug",
@@ -90,10 +92,10 @@ func main() {
 			},
 			&cli.StringFlag{
 				Name:        "listen",
-				Aliases:     []string{"l"},
-				Value:       "8080",
-				Usage:       "port to bind",
-				Destination: &conf.ListenPort,
+				Aliases:     []string{"l", "listen-addr"},
+				Value:       config.DefaultListenAddr,
+				Usage:       "address to bind (host:port or port, e.g. 127.0.0.1:8080, :8080, [::1]:8080)",
+				Destination: &conf.ListenAddr,
 			},
 			&cli.StringFlag{
 				Name:        "debug-port",
@@ -129,12 +131,20 @@ func main() {
 				conf.NoProxyCIDR = append(conf.NoProxyCIDR, n)
 			}
 
-			return runGus(conf)
+			return action(conf)
 		},
 	}
 
 	sort.Sort(cli.FlagsByName(app.Flags))
+	return app
+}
 
+func main() {
+	conf := &config.Config{
+		NoProxyCIDR: make([]*net.IPNet, 0),
+	}
+
+	app := newApp(conf, runGus)
 	if err := app.Run(os.Args); err != nil {
 		logrus.Fatal(err)
 	}
