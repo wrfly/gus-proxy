@@ -1,12 +1,12 @@
 package gus
 
 import (
+	"errors"
 	"math/rand"
 	"net"
 	"net/http"
 	"sort"
-	"sync"
-	"time"
+	"sync/atomic"
 
 	"github.com/elazarl/goproxy"
 	"github.com/sirupsen/logrus"
@@ -17,30 +17,30 @@ import (
 	"github.com/wrfly/gus-proxy/utils"
 )
 
+// GusProxy is the HTTP proxy handler interface exposed by Gustavo.
 type GusProxy http.Handler
 
-// Gustavo main structure
+// Gustavo is the main proxy router that dispatches each request to an upstream proxy.
 type Gustavo struct {
 	proxyHosts  func() []*proxy.Host
 	directProxy *goproxy.ProxyHttpServer
 	noProxyList []*net.IPNet
 
-	scheduler string // round-robin/random/ping
+	scheduler string // round_robin / random / ping
 	randomUA  bool
 	dnsDB     *db.DNS
-	next      int
-	m         sync.Mutex
+	next      atomic.Uint64
 }
 
 func (gs *Gustavo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	logrus.Debugf("request: %v", r.URL)
-	defer r.Body.Close()
-	// keep alive all requests
-	// r.Header.Set("Connection", "keep-alive")
+	if r.Body != nil {
+		defer r.Body.Close()
+	}
 
-	// rebuild request
-	hostIP := ""
-	hostIP, r.URL.Host = gs.dnsDB.SelectIP(r.Host)
+	// Rebuild request destination with a resolved IP from DNS cache.
+	hostIP, resolvedHost := gs.dnsDB.SelectIP(r.Host)
+	r.URL.Host = resolvedHost
 	if gs.randomUA {
 		r.Header.Set("User-Agent", utils.RandomUA())
 	}
@@ -56,85 +56,80 @@ func (gs *Gustavo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		logrus.Debugf("use proxy: %s", selectedProxy.Addr)
 		selectedProxy.ServeHTTP(w, r)
 		if w.Header().Get("PROXY_CODE") == "500" {
-			// FIXME: potential data race
-			selectedProxy.Available = false
-			// proxy is down
+			selectedProxy.SetAvailable(false)
 			logrus.Errorf("proxy [%s] is down", selectedProxy.Addr)
 		}
 		return
 	}
-	// when there is no proxy available, we connect the target directly
+
+	// When there is no proxy available, connect to the target directly.
 	logrus.Error("no proxy available, direct connect")
 	gs.directProxy.ServeHTTP(w, r)
 }
 
-// SelectProxy returns a proxy depends on your scheduler
-func (gs *Gustavo) SelectProxy() (rProxy *proxy.Host) {
-	if len(gs.proxyHosts()) == 0 {
-		// no proxy avaliable
+func (gs *Gustavo) availableHosts() []*proxy.Host {
+	hosts := gs.proxyHosts()
+	if len(hosts) == 0 {
+		return nil
+	}
+	available := make([]*proxy.Host, 0, len(hosts))
+	for _, h := range hosts {
+		if h != nil && h.IsAvailable() {
+			available = append(available, h)
+		}
+	}
+	return available
+}
+
+// SelectProxy returns a proxy according to the configured scheduler.
+func (gs *Gustavo) SelectProxy() *proxy.Host {
+	hosts := gs.availableHosts()
+	if len(hosts) == 0 {
 		return nil
 	}
 
 	switch gs.scheduler {
 	case proxy.RR:
-		return gs.roundRobin()
+		return gs.roundRobin(hosts)
 	case proxy.RANDOM:
-		return gs.randomProxy()
+		return gs.randomProxy(hosts)
+	case proxy.PING:
+		return gs.pingProxy(hosts)
 	default:
-		return gs.roundRobin()
+		return gs.roundRobin(hosts)
 	}
 }
 
-func (gs *Gustavo) roundRobin() *proxy.Host {
-	gs.m.Lock()
-	defer gs.m.Unlock()
-
-	ph := gs.proxyHosts()
-	// if next greater than total num, reset to 0
-	if gs.next >= len(ph) {
-		gs.next = 0
-	}
-	gs.next++
-
-	return ph[gs.next-1]
+func (gs *Gustavo) roundRobin(hosts []*proxy.Host) *proxy.Host {
+	idx := gs.next.Add(1) - 1
+	return hosts[idx%uint64(len(hosts))]
 }
 
-func (gs *Gustavo) randomProxy() *proxy.Host {
-	availableProxy := gs.proxyHosts()
-
-	source := rand.NewSource(time.Now().UnixNano())
-	r := rand.New(source)
-	use := r.Int() % len(availableProxy)
-	rProxy := availableProxy[use]
-
-	return rProxy
+func (gs *Gustavo) randomProxy(hosts []*proxy.Host) *proxy.Host {
+	return hosts[rand.Intn(len(hosts))]
 }
 
-func (gs *Gustavo) pingProxy() *proxy.Host {
-	availableProxy := gs.proxyHosts()
-
-	sort.Slice(availableProxy, func(i, j int) bool {
-		return availableProxy[i].Ping < availableProxy[j].Ping
+func (gs *Gustavo) pingProxy(hosts []*proxy.Host) *proxy.Host {
+	sorted := make([]*proxy.Host, len(hosts))
+	copy(sorted, hosts)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].Ping() < sorted[j].Ping()
 	})
 
-	source := rand.NewSource(time.Now().UnixNano())
-	r := rand.New(source)
-	// 随机取前1/3 || len
-	use := r.Int() % (func() int {
-		l := len(availableProxy)
-		if l <= 3 {
-			return l
-		}
-		return l / 3
-	}())
-	rProxy := availableProxy[use]
-
-	return rProxy
+	// Pick randomly from the fastest 1/3 proxies (or all when <= 3).
+	topN := len(sorted)
+	if topN > 3 {
+		topN = topN / 3
+	}
+	return sorted[rand.Intn(topN)]
 }
 
 func (gs *Gustavo) notProxyThisHost(host string) bool {
+	target := net.ParseIP(host)
+	if target == nil {
+		return false
+	}
 	for _, n := range gs.noProxyList {
-		target := net.ParseIP(host)
 		if n.Contains(target) {
 			logrus.Debugf("no proxy %s %s", n, target)
 			return true
@@ -143,21 +138,24 @@ func (gs *Gustavo) notProxyThisHost(host string) bool {
 	return false
 }
 
-// New round proxy servers
-func New(conf *config.Config, DNSdb *db.DNS) GusProxy {
-	logrus.Debugf("init proxy")
-	if DNSdb == nil {
-		logrus.Fatal("DNS DB is nil")
+// New creates a new Gustavo proxy handler from conf and dnsDB.
+func New(conf *config.Config, dnsDB *db.DNS) (GusProxy, error) {
+	logrus.Debug("init proxy")
+	if conf == nil {
+		return nil, errors.New("config is nil")
+	}
+	if dnsDB == nil {
+		return nil, errors.New("DNS DB is nil")
 	}
 	if len(conf.ProxyHosts()) == 0 {
-		logrus.Fatal("no available proxy to use")
+		return nil, errors.New("no available proxy to use")
 	}
 	return &Gustavo{
 		proxyHosts:  conf.ProxyHosts,
 		scheduler:   conf.Scheduler,
 		noProxyList: conf.NoProxyCIDR,
-		dnsDB:       DNSdb,
+		dnsDB:       dnsDB,
 		randomUA:    conf.RandomUA,
 		directProxy: goproxy.NewProxyHttpServer(),
-	}
+	}, nil
 }

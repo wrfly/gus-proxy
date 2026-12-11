@@ -1,14 +1,14 @@
 module github.com/wrfly/gus-proxy
 
-go 1.20
+go 1.22
 
 require (
-	github.com/boltdb/bolt v1.3.1
 	github.com/elazarl/goproxy v0.0.0-20230808193330-2592e75ae04a
 	github.com/shadowsocks/go-shadowsocks2 v0.1.5
 	github.com/sirupsen/logrus v1.9.3
-	github.com/stretchr/testify v1.7.0
+	github.com/stretchr/testify v1.8.4
 	github.com/urfave/cli/v2 v2.25.7
+	go.etcd.io/bbolt v1.3.11
 	golang.org/x/net v0.15.0
 )
 
@@ -20,6 +20,6 @@ require (
 	github.com/russross/blackfriday/v2 v2.1.0 // indirect
 	github.com/xrash/smetrics v0.0.0-20201216005158-039620a65673 // indirect
 	golang.org/x/crypto v0.13.0 // indirect
-	golang.org/x/sys v0.12.0 // indirect
+	golang.org/x/sys v0.15.0 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )

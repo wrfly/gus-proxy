@@ -11,6 +11,7 @@ import (
 	"github.com/urfave/cli/v2"
 
 	"github.com/wrfly/gus-proxy/config"
+	"github.com/wrfly/gus-proxy/proxy"
 )
 
 const helpTemplate = `NAME:
@@ -55,6 +56,12 @@ func main() {
 				Usage:       "proxy file path, filepath or URL",
 				Destination: &conf.ProxyFilePath,
 			},
+			&cli.StringFlag{
+				Name:        "check-url",
+				Value:       proxy.DefaultCheckURL,
+				Usage:       "URL used to check proxy availability",
+				Destination: &conf.ProxyCheckURL,
+			},
 			&cli.StringSliceFlag{
 				Name:    "no-proxy-cidr",
 				Aliases: []string{"np"},
@@ -77,7 +84,7 @@ func main() {
 			&cli.StringFlag{
 				Name:        "scheduler",
 				Aliases:     []string{"s"},
-				Value:       "round_robin",
+				Value:       proxy.RR,
 				Usage:       "scheduler: round_robin|ping|random",
 				Destination: &conf.Scheduler,
 			},
@@ -109,17 +116,18 @@ func main() {
 		},
 		CustomAppHelpTemplate: helpTemplate,
 		Action: func(c *cli.Context) error {
-			logrus.SetLevel(logrus.DebugLevel)
+			if conf.Debug {
+				logrus.SetLevel(logrus.DebugLevel)
+			}
 
 			for _, cidr := range c.StringSlice("no-proxy-cidr") {
 				_, n, err := net.ParseCIDR(cidr)
 				if err != nil {
-					logrus.Fatalf("invalid CIDR: %s, error: %s", cidr, err)
+					return fmt.Errorf("invalid CIDR: %s, error: %w", cidr, err)
 				}
 				logrus.Debugf("append CIDR %s", n.String())
 				conf.NoProxyCIDR = append(conf.NoProxyCIDR, n)
 			}
-			logrus.SetLevel(logrus.InfoLevel)
 
 			return runGus(conf)
 		},
@@ -127,5 +135,7 @@ func main() {
 
 	sort.Sort(cli.FlagsByName(app.Flags))
 
-	app.Run(os.Args)
+	if err := app.Run(os.Args); err != nil {
+		logrus.Fatal(err)
+	}
 }

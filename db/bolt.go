@@ -3,113 +3,111 @@ package db
 import (
 	"fmt"
 	"math/rand"
-	"os"
+	"net"
 	"strings"
+	"time"
 
-	"github.com/boltdb/bolt"
 	"github.com/sirupsen/logrus"
+	bolt "go.etcd.io/bbolt"
 
 	"github.com/wrfly/gus-proxy/utils"
 )
 
-var (
-	bktName = []byte("DNS")
-)
+var bktName = []byte("DNS")
 
-// DNS database
+// LookupFunc resolves a domain name to IPv4 addresses.
+type LookupFunc func(domain string) ([]string, error)
+
+// DNS caches domain-to-IPv4 mappings in BoltDB.
 type DNS struct {
-	db *bolt.DB
+	db     *bolt.DB
+	lookup LookupFunc
 }
 
-// New database file, create one if not exist
+// New opens (or creates) the BoltDB file at dbFileName and initializes the DNS bucket.
 func New(dbFileName string) (*DNS, error) {
-	if _, err := os.Stat(dbFileName); os.IsNotExist(err) {
-		// create the file
-		_, err := os.Create(dbFileName)
-		if err != nil {
-			return nil, err
-		}
-	}
-	dnsDB, err := bolt.Open(dbFileName, 0600, nil)
+	dnsDB, err := bolt.Open(dbFileName, 0600, &bolt.Options{Timeout: 3 * time.Second})
 	if err != nil {
 		return nil, err
 	}
 
-	dnsDB.Update(func(tx *bolt.Tx) error {
-		_, err := tx.CreateBucket(bktName)
+	if err := dnsDB.Update(func(tx *bolt.Tx) error {
+		_, err := tx.CreateBucketIfNotExists(bktName)
 		if err != nil {
-			return fmt.Errorf("create bucket: %s", err)
+			return fmt.Errorf("create bucket: %w", err)
 		}
 		return nil
-	})
+	}); err != nil {
+		dnsDB.Close()
+		return nil, err
+	}
 
 	return &DNS{
-		db: dnsDB,
+		db:     dnsDB,
+		lookup: utils.LookupHost,
 	}, nil
 }
 
-// Close the DB
+// SetLookupFunc overrides the DNS lookup function (primarily for testing).
+func (d *DNS) SetLookupFunc(fn LookupFunc) {
+	if fn != nil {
+		d.lookup = fn
+	}
+}
+
+// Close closes the underlying BoltDB.
 func (d *DNS) Close() error {
 	return d.db.Close()
 }
 
-// setDNS to the DB
+// setDNS stores resolved IP addresses for domain.
 func (d *DNS) setDNS(domain string, answer []string) error {
 	answerStr := strings.Join(answer, "|")
-	err := d.db.Update(func(tx *bolt.Tx) error {
+	return d.db.Update(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bktName)
-		err := b.Put([]byte(domain), []byte(answerStr))
-		return err
+		return b.Put([]byte(domain), []byte(answerStr))
 	})
-	return err
 }
 
-// query domain from DB
+// query returns cached IP addresses for domain, or nil if not found.
 func (d *DNS) query(domain string) (answer []string) {
-	d.db.View(func(tx *bolt.Tx) error {
+	_ = d.db.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bktName)
 		v := b.Get([]byte(domain))
+		if len(v) == 0 {
+			return nil
+		}
 		answer = strings.Split(string(v), "|")
 		return nil
 	})
-	if len(answer) == 0 {
-		return nil
-	}
-	if answer[0] == "" {
-		return nil
-	}
 	return answer
 }
 
-// SelectIP domain -> IP
-// kfd.me:8080 -> xx.x.xx.x:8080
-func (dnsDB *DNS) SelectIP(domainPort string) (host, hostPort string) {
-	str := strings.Split(domainPort, ":")
-	domain := str[0]
-	port := "80"
-	if len(str) == 2 {
-		port = str[1]
+// SelectIP resolves domainPort (e.g. "ip.kfd.me:8080" or "ip.kfd.me") to a randomly
+// selected IPv4 address and returns both the host IP and "ip:port".
+func (d *DNS) SelectIP(domainPort string) (host, hostPort string) {
+	domain, port, err := net.SplitHostPort(domainPort)
+	if err != nil {
+		domain = domainPort
+		port = "80"
 	}
 
-	ips := dnsDB.query(domain)
+	ips := d.query(domain)
 	logrus.Debugf("query %s IP: %v", domain, ips)
-	// not found in db
 	if len(ips) == 0 {
-		digIPs, err := utils.LookupHost(domain)
-		if err != nil {
-			logrus.Errorf("Dig Error: %s", err)
-			return "127.0.0.1", "127.0.0.1:80"
+		digIPs, err := d.lookup(domain)
+		if err != nil || len(digIPs) == 0 {
+			logrus.Errorf("Dig Error: %v", err)
+			return "127.0.0.1", net.JoinHostPort("127.0.0.1", port)
 		}
-		// set to db
 		logrus.Debugf("Set DNS DB: domain: %s IP: %v", domain, digIPs)
-		if err := dnsDB.setDNS(domain, digIPs); err != nil {
+		if err := d.setDNS(domain, digIPs); err != nil {
 			logrus.Error(err)
 		}
 		ips = digIPs
 	}
 
-	host = ips[rand.Int()%len(ips)]
-	hostPort = host + ":" + port
-
-	return
+	host = ips[rand.Intn(len(ips))]
+	hostPort = net.JoinHostPort(host, port)
+	return host, hostPort
 }

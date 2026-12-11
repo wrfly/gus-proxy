@@ -1,10 +1,11 @@
 package main
 
 import (
-	"io/ioutil"
+	"io"
 	"log"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,6 +24,7 @@ func main() {
 
 	var (
 		wg        sync.WaitGroup
+		mu        sync.Mutex
 		successed uint32
 		failed    uint32
 		ipMap     = make(map[string]bool, 100)
@@ -40,7 +42,7 @@ func main() {
 			)
 			defer func() {
 				wg.Done()
-				if err != nil || bs == nil {
+				if err != nil || len(bs) == 0 {
 					atomic.AddUint32(&failed, 1)
 					if err == nil {
 						logE.Printf("bad length of bytes: %d\n", len(bs))
@@ -50,9 +52,11 @@ func main() {
 					}
 					return
 				}
-				remoteIP := string(bs)
+				remoteIP := strings.TrimSpace(string(bs))
 				logI.Printf("IP: %s", remoteIP)
+				mu.Lock()
 				ipMap[remoteIP] = true
+				mu.Unlock()
 				atomic.AddUint32(&successed, 1)
 			}()
 
@@ -61,7 +65,7 @@ func main() {
 				return
 			}
 			defer resp.Body.Close()
-			bs, err = ioutil.ReadAll(resp.Body)
+			bs, err = io.ReadAll(resp.Body)
 		}()
 	}
 
@@ -71,5 +75,5 @@ func main() {
 }
 
 func use(s time.Time) time.Duration {
-	return time.Now().Sub(s).Truncate(time.Millisecond)
+	return time.Since(s).Truncate(time.Millisecond)
 }
