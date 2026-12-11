@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,6 +20,9 @@ import (
 
 // DefaultCheckURL is the default endpoint used to check proxy availability.
 const DefaultCheckURL = utils.DefaultIPCheckURL
+
+// DefaultCheckTimeout is the default timeout used for proxy availability checks.
+const DefaultCheckTimeout = utils.DefaultIPCheckTimeout
 
 var (
 	localIPMu sync.RWMutex
@@ -35,7 +39,7 @@ func LocalIP() string {
 // SetLocalIP sets the cached local public IP address.
 func SetLocalIP(ip string) {
 	localIPMu.Lock()
-	localIP = ip
+	localIP = strings.TrimSpace(ip)
 	localIPMu.Unlock()
 }
 
@@ -103,10 +107,11 @@ func (h *Hosts) Host(i int) *Host {
 
 // Host defines an upstream proxy server.
 type Host struct {
-	Type     string // http, https, socks4, socks5, ss, or direct
-	Addr     string // e.g. socks5://127.0.0.1:1080
-	Auth     proxy.Auth
-	CheckURL string // optional override; defaults to DefaultCheckURL
+	Type         string // http, https, socks4, socks5, ss, or direct
+	Addr         string // e.g. socks5://127.0.0.1:1080
+	Auth         proxy.Auth
+	CheckURL     string        // optional override; defaults to DefaultCheckURL
+	CheckTimeout time.Duration // optional override; defaults to DefaultCheckTimeout
 
 	available atomic.Bool
 	pingBits  atomic.Uint32
@@ -175,7 +180,12 @@ func (host *Host) CheckAvailable() error {
 		checkURL = DefaultCheckURL
 	}
 
-	cli := &http.Client{Timeout: 3 * time.Second}
+	timeout := host.CheckTimeout
+	if timeout <= 0 {
+		timeout = DefaultCheckTimeout
+	}
+
+	cli := &http.Client{Timeout: timeout}
 	if host.proxy != nil {
 		cli.Transport = host.proxy.Tr
 	}
@@ -187,14 +197,19 @@ func (host *Host) CheckAvailable() error {
 		host.SetAvailable(false)
 		return fmt.Errorf("request failed: %w", err)
 	}
+	ip = strings.TrimSpace(ip)
+	if ip == "" {
+		host.SetAvailable(false)
+		return fmt.Errorf("empty IP response from %s", checkURL)
+	}
 	latencyMs := float32(time.Since(start).Microseconds()) / 1000.0
 
 	logrus.Debugf("proxy [%s] got IP %s (%.2fms)", host.Addr, ip, latencyMs)
 	if host.Type != DIRECT {
-		curLocalIP := LocalIP()
+		curLocalIP := strings.TrimSpace(LocalIP())
 		if curLocalIP == "" {
 			if resolved, rerr := ResolveLocalIP(checkURL); rerr == nil {
-				curLocalIP = resolved
+				curLocalIP = strings.TrimSpace(resolved)
 			} else {
 				logrus.Debugf("failed to resolve local IP: %v", rerr)
 			}

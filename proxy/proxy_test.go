@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/elazarl/goproxy"
 	"github.com/shadowsocks/go-shadowsocks2/shadowaead"
@@ -324,6 +325,97 @@ func TestHTTPProxy(t *testing.T) {
 		err := h.CheckAvailable()
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "same IP")
+		assert.False(t, h.IsAvailable())
+	})
+
+	t.Run("trims whitespace for IPv6 and same-IP comparison", func(t *testing.T) {
+		SetLocalIP("  198.51.100.1\r\n")
+		defer SetLocalIP("198.51.100.1")
+
+		sameWithSpaceSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("  198.51.100.1 \r\n"))
+		}))
+		defer sameWithSpaceSrv.Close()
+
+		httpProxy := startMockHTTPProxy(t, "", "")
+		defer httpProxy.Close()
+
+		h := &Host{Addr: httpProxy.URL, CheckURL: sameWithSpaceSrv.URL}
+		require.NoError(t, h.Init())
+		err := h.CheckAvailable()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "same IP")
+
+		ipv6Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(" \t2402:4e00:1234::1\r\n"))
+		}))
+		defer ipv6Srv.Close()
+
+		h.CheckURL = ipv6Srv.URL
+		require.NoError(t, h.CheckAvailable())
+		assert.True(t, h.IsAvailable())
+	})
+
+	t.Run("empty IP response rejected", func(t *testing.T) {
+		emptySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("   \r\n"))
+		}))
+		defer emptySrv.Close()
+
+		httpProxy := startMockHTTPProxy(t, "", "")
+		defer httpProxy.Close()
+
+		h := &Host{Addr: httpProxy.URL, CheckURL: emptySrv.URL}
+		require.NoError(t, h.Init())
+		err := h.CheckAvailable()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "empty IP")
+		assert.False(t, h.IsAvailable())
+	})
+}
+
+func TestCheckAvailableTimeout(t *testing.T) {
+	assert.Equal(t, 8*time.Second, DefaultCheckTimeout)
+	SetLocalIP("198.51.100.1")
+
+	t.Run("tolerates slow >3s residential proxy under default 8s timeout", func(t *testing.T) {
+		slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			time.Sleep(3200 * time.Millisecond)
+			_, _ = w.Write([]byte("203.0.113.200\n"))
+		}))
+		defer slowSrv.Close()
+
+		httpProxy := startMockHTTPProxy(t, "", "")
+		defer httpProxy.Close()
+
+		h := &Host{Addr: httpProxy.URL, CheckURL: slowSrv.URL}
+		require.NoError(t, h.Init())
+		require.NoError(t, h.CheckAvailable())
+		assert.True(t, h.IsAvailable())
+		assert.GreaterOrEqual(t, h.Ping(), float32(3000))
+	})
+
+	t.Run("fails when exceeding configured check timeout", func(t *testing.T) {
+		slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-time.After(300 * time.Millisecond):
+				_, _ = w.Write([]byte("203.0.113.201\n"))
+			case <-r.Context().Done():
+			}
+		}))
+		defer slowSrv.Close()
+
+		httpProxy := startMockHTTPProxy(t, "", "")
+		defer httpProxy.Close()
+
+		h := &Host{
+			Addr:         httpProxy.URL,
+			CheckURL:     slowSrv.URL,
+			CheckTimeout: 80 * time.Millisecond,
+		}
+		require.NoError(t, h.Init())
+		err := h.CheckAvailable()
+		require.Error(t, err)
 		assert.False(t, h.IsAvailable())
 	})
 }

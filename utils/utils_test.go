@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -41,6 +42,8 @@ func TestHashSlice(t *testing.T) {
 }
 
 func TestPublicIPFrom(t *testing.T) {
+	assert.Equal(t, 8*time.Second, DefaultIPCheckTimeout)
+
 	t.Run("success trims whitespace", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(" 203.0.113.42 \n"))

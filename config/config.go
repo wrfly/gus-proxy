@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +20,10 @@ import (
 	"github.com/wrfly/gus-proxy/utils"
 )
 
+// DefaultListenAddr is the default TCP address gus-proxy binds to.
+// It binds loopback by default to avoid exposing an open proxy publicly.
+const DefaultListenAddr = "127.0.0.1:8080"
+
 // Config holds runtime configuration and manages the active proxy pool.
 type Config struct {
 	Debug               bool
@@ -26,9 +31,11 @@ type Config struct {
 	ProxyCheckURL       string
 	NoProxyCIDR         []*net.IPNet
 	Scheduler           string
-	ListenPort          string
+	ListenAddr          string
+	ListenPort          string // deprecated: kept for backward compatibility; normalized to 127.0.0.1:<port>
 	DebugPort           string
 	RandomUA            bool
+	LocalDNS            bool
 	ProxyUpdateInterval int
 	DBFilePath          string
 
@@ -56,7 +63,24 @@ func (c *Config) checkURL() string {
 	return proxy.DefaultCheckURL
 }
 
-// Validate checks configuration values and ensures the proxy source and listen port are usable.
+// ResolvedListenAddr returns the normalized TCP listen address.
+// Precedence: ListenAddr > ListenPort > DefaultListenAddr.
+// A bare port number (e.g. "8080") is bound to 127.0.0.1 to avoid exposing an open proxy.
+func (c *Config) ResolvedListenAddr() string {
+	raw := strings.TrimSpace(c.ListenAddr)
+	if raw == "" {
+		raw = strings.TrimSpace(c.ListenPort)
+	}
+	if raw == "" {
+		return DefaultListenAddr
+	}
+	if port, err := strconv.Atoi(raw); err == nil && port >= 0 && port <= 65535 {
+		return net.JoinHostPort("127.0.0.1", raw)
+	}
+	return raw
+}
+
+// Validate checks configuration values and ensures the proxy source and listen address are usable.
 func (c *Config) Validate() error {
 	logrus.Debugf("get proxyfile [%s]", c.ProxyFilePath)
 	c.proxyFilePathIsURL = false
@@ -81,10 +105,14 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("unknown scheduler: %s", c.Scheduler)
 	}
 
-	// Verify the listen port can be bound.
-	l, err := net.Listen("tcp4", fmt.Sprintf("0.0.0.0:%s", c.ListenPort))
+	// Verify the listen address is valid and can be bound.
+	listenAddr := c.ResolvedListenAddr()
+	if _, _, err := net.SplitHostPort(listenAddr); err != nil {
+		return fmt.Errorf("invalid listen address %q: %w", listenAddr, err)
+	}
+	l, err := net.Listen("tcp", listenAddr)
 	if err != nil {
-		return fmt.Errorf("bind port error: %w", err)
+		return fmt.Errorf("bind address %s error: %w", listenAddr, err)
 	}
 	l.Close()
 

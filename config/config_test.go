@@ -79,6 +79,77 @@ func TestConfigValidate(t *testing.T) {
 		}
 		assert.Error(t, c.Validate())
 	})
+
+	t.Run("custom listen addr ipv4 loopback", func(t *testing.T) {
+		c := Config{
+			ProxyFilePath: tmpFile,
+			Scheduler:     proxy.RR,
+			ListenAddr:    "127.0.0.1:0",
+		}
+		require.NoError(t, c.Validate())
+	})
+
+	t.Run("custom listen addr ipv6 loopback", func(t *testing.T) {
+		ln, err := net.Listen("tcp6", "[::1]:0")
+		if err != nil {
+			t.Skipf("IPv6 loopback unavailable: %v", err)
+		}
+		ln.Close()
+
+		c := Config{
+			ProxyFilePath: tmpFile,
+			Scheduler:     proxy.RR,
+			ListenAddr:    "[::1]:0",
+		}
+		require.NoError(t, c.Validate())
+	})
+
+	t.Run("invalid listen addr", func(t *testing.T) {
+		for _, bad := range []string{"127.0.0.1", "not-a-valid-addr", "127.0.0.1:99999"} {
+			c := Config{
+				ProxyFilePath: tmpFile,
+				Scheduler:     proxy.RR,
+				ListenAddr:    bad,
+			}
+			assert.Error(t, c.Validate(), "expected error for listen addr %q", bad)
+		}
+	})
+
+	t.Run("occupied custom listen addr", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		defer ln.Close()
+
+		c := Config{
+			ProxyFilePath: tmpFile,
+			Scheduler:     proxy.RR,
+			ListenAddr:    ln.Addr().String(),
+		}
+		assert.Error(t, c.Validate())
+	})
+}
+
+func TestResolvedListenAddr(t *testing.T) {
+	tests := []struct {
+		name       string
+		listenAddr string
+		listenPort string
+		want       string
+	}{
+		{name: "empty defaults to loopback 8080", want: DefaultListenAddr},
+		{name: "bare ListenAddr port binds loopback", listenAddr: "9090", want: "127.0.0.1:9090"},
+		{name: "legacy ListenPort binds loopback", listenPort: "8088", want: "127.0.0.1:8088"},
+		{name: "ListenAddr overrides ListenPort", listenAddr: "0.0.0.0:8080", listenPort: "9090", want: "0.0.0.0:8080"},
+		{name: "explicit loopback ip:port", listenAddr: "127.0.0.1:18080", want: "127.0.0.1:18080"},
+		{name: "wildcard colon port", listenAddr: ":8080", want: ":8080"},
+		{name: "ipv6 loopback", listenAddr: "[::1]:8080", want: "[::1]:8080"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{ListenAddr: tc.listenAddr, ListenPort: tc.listenPort}
+			assert.Equal(t, tc.want, cfg.ResolvedListenAddr())
+		})
+	}
 }
 
 func TestConfigLoadAndUpdateProxies(t *testing.T) {
