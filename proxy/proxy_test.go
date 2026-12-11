@@ -292,6 +292,8 @@ func TestHTTPProxy(t *testing.T) {
 		h := &Host{Addr: addr, CheckURL: ipSrv.URL}
 		require.NoError(t, h.Init())
 		assert.Equal(t, proxy.Auth{User: "alice", Password: "secret"}, h.Auth)
+		require.NoError(t, h.CheckAvailable())
+		assert.True(t, h.IsAvailable())
 
 		// Verify ServeHTTP injects Proxy-Authorization header when forwarding.
 		frontend := httptest.NewServer(h)
